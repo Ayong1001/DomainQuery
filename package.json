@@ -1,0 +1,19 @@
+{
+  "name": "domain-query",
+  "bin": "main.js",
+  "pkg": {
+    "targets": [
+      "node18-macos-x64",
+      "node18-macos-arm64",
+      "node18-linux-x64",
+      "node18-win-x64"
+    ]
+  },
+  "scripts": {
+    "build": "npx --yes pkg . --out-path dist --targets node18-win-x64",
+    "build-all": "npx --yes pkg . --out-path dist"
+  },
+  "dependencies": {
+    "xlsx": "^0.18.5"
+  }
+}
