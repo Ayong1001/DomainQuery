@@ -57,7 +57,7 @@
 
 ## 注意事项
 
-- AppCode需要从阿里云市场购买：https://market.aliyun.com/products/57124001/cmapi00000010.html
+- AppCode需要从阿里云市场购买：https://market.aliyun.com/detail/cmapi00065249?spm=5176.29867242_210807074.0.0.44e83e7eHOwREB#sku=yuncode5924900001
 - 程序支持跨平台运行（Windows、macOS、Linux）
 - 查询结果会自动缓存，避免重复查询
 - 程序具有智能错误处理机制，确保在异常情况下也能输出部分结果
