@@ -58,17 +58,19 @@ function saveAppcode(appcode) {
  * @returns {Promise<string>} 用户输入的appcode
  */
 function promptForAppcode() {
-  return new Promise((resolve) => {
+  return new Promise(resolve => {
     const rl = readline.createInterface({
       input: process.stdin,
-      output: process.stdout
+      output: process.stdout,
     })
-    
-    console.log('\n⚠️  连续查询失败次数过多')
-    console.log('请访问 https://market.aliyun.com/detail/cmapi00065249?spm=5176.29867242_2049197012.0.0.946d3e7ej1P9wF#sku=yuncode5924900001 获取新的appcode')
+
+    console.log('\n⚠️  请访问以下地址获取新的appcode')
+    console.log(
+      'https://market.aliyun.com/detail/cmapi00065249?spm=5176.29867242_2049197012.0.0.946d3e7ej1P9wF#sku=yuncode5924900001',
+    )
     console.log('')
-    
-    rl.question('请输入新的appcode: ', (answer) => {
+
+    rl.question('请输入新的appcode: ', answer => {
       rl.close()
       resolve(answer.trim())
     })
@@ -128,7 +130,7 @@ function buildOutputFileName(date = new Date()) {
   const M = formatTwoDigits(date.getMonth() + 1)
   const d = formatTwoDigits(date.getDate())
   const yyyy = date.getFullYear()
-  return `${hh}-${mm}-${ss}-${M}-${d}-${yyyy}.xlsx`
+  return `${hh}-${mm}-${ss}-${M}-${d}-${yyyy}-domain.xlsx`
 }
 
 /**
@@ -197,7 +199,7 @@ async function queryIcpViaAliyun(domain, appcode) {
       },
     )
     clearTimeout(t)
-    
+
     // 检查响应状态码
     if (resp.status === 403) {
       return {
@@ -208,7 +210,7 @@ async function queryIcpViaAliyun(domain, appcode) {
         statusCode: 403,
       }
     }
-    
+
     let data = null
     try {
       data = await resp.json()
@@ -229,7 +231,13 @@ async function queryIcpViaAliyun(domain, appcode) {
       const candidate = data.data || data.result || data.icpInfo || null
       if (candidate && typeof candidate === 'object') record = candidate
     }
-    const companyName = record && (record.unit || record.companyName || record.subject || record.mainLicenseSubject) || null
+    const companyName =
+      (record &&
+        (record.unit ||
+          record.companyName ||
+          record.subject ||
+          record.mainLicenseSubject)) ||
+      null
     return {
       companyName: companyName || null,
       record: record || null,
@@ -266,26 +274,53 @@ async function queryCompanyNameDetailed(domain, appcode) {
   }
 }
 
+// 旧的 readDomainsFromExcel 已不再使用，逻辑由 readExcelPlan 覆盖
+
 /**
- * 从 Excel 首张表读取域名：
- * - 优先寻找标题为“上报域名”的列；找不到则使用第一列
- * - 单元格内若包含回车，按多行拆分
+ * 读取 Excel 并根据“查询时间”筛选需要查询的域名，同时保留原始行用于最终回填导出
+ * 仅当该行“查询时间”为空时，才纳入查询范围
  * @param {string} filePath Excel 文件路径
- * @returns {string[]} 读取到的域名列表（已规范化，可能包含重复）
+ * @returns {{
+ *   sheetName: string,
+ *   rows: any[][],               // 原始表的二维数组（包含表头）
+ *   header: string[],            // 规范化后的表头
+ *   domainColIdx: number,        // 上报域名列索引（或0）
+ *   timeColIdx: number,          // 查询时间列索引（-1表示不存在）
+ *   rowIndexByDomain: Map<string, number[]>, // 待查询域名到其所在的行索引列表（仅包含查询时间为空的行）
+ *   domainsToQuery: string[],    // 需要查询的域名列表（可含重复，后续再去重）
+ * }}
  */
-function readDomainsFromExcel(filePath) {
+function readExcelPlan(filePath) {
   const wb = xlsx.readFile(filePath)
   const sheetName = wb.SheetNames[0]
   const sheet = wb.Sheets[sheetName]
   const rows = xlsx.utils.sheet_to_json(sheet, { header: 1, defval: '' })
-  if (rows.length === 0) return []
+  if (rows.length === 0) {
+    return {
+      sheetName,
+      rows,
+      header: [],
+      domainColIdx: 0,
+      timeColIdx: -1,
+      rowIndexByDomain: new Map(),
+      domainsToQuery: [],
+    }
+  }
   const header = rows[0].map(v => String(v).trim())
   let domainColIdx = 0
   const idx = header.findIndex(h => h === '上报域名')
   if (idx >= 0) domainColIdx = idx
-  const domains = []
+  const timeColIdx = header.findIndex(h => h === '查询时间')
+
+  const rowIndexByDomain = new Map()
+  const domainsToQuery = []
+
   for (let i = 1; i < rows.length; i++) {
     const raw = rows[i][domainColIdx]
+    const timeVal = timeColIdx >= 0 ? rows[i][timeColIdx] : ''
+    const shouldProcess = !timeVal // 仅当查询时间为空
+    if (!shouldProcess) continue
+
     if (typeof raw === 'string' && raw.includes('\n')) {
       const parts = raw
         .split(/\r?\n+/)
@@ -293,14 +328,119 @@ function readDomainsFromExcel(filePath) {
         .filter(Boolean)
       for (const p of parts) {
         const normalized = normalizeDomain(p)
-        if (normalized) domains.push(normalized)
+        if (!normalized) continue
+        domainsToQuery.push(normalized)
+        if (!rowIndexByDomain.has(normalized))
+          rowIndexByDomain.set(normalized, [])
+        rowIndexByDomain.get(normalized).push(i)
       }
     } else {
       const normalized = normalizeDomain(raw)
-      if (normalized) domains.push(normalized)
+      if (!normalized) continue
+      domainsToQuery.push(normalized)
+      if (!rowIndexByDomain.has(normalized))
+        rowIndexByDomain.set(normalized, [])
+      rowIndexByDomain.get(normalized).push(i)
     }
   }
-  return domains
+
+  return {
+    sheetName,
+    rows,
+    header,
+    domainColIdx,
+    timeColIdx,
+    rowIndexByDomain,
+    domainsToQuery,
+  }
+}
+
+/**
+ * 基于查询结果将数据回填到原始行，生成最终导出的二维数组
+ * - 若表头缺少目标字段，会自动追加该列
+ * - 仅回填原先“查询时间”为空的行（避免改动既有数据）
+ * @param {ReturnType<typeof readExcelPlan>} plan
+ * @param {Map<string, {record:any, firstQueryAt:string}>} domainToRecord
+ * @returns {any[][]} 导出用二维数组（包含表头）
+ */
+function buildAugmentedOutput(plan, domainToRecord) {
+  const rows = plan.rows.map(r => (Array.isArray(r) ? r.slice() : []))
+  const header = rows[0] ? rows[0].map(v => String(v).trim()) : []
+
+  // 确保表头包含这些字段
+  const ensureCol = name => {
+    let idx = header.findIndex(h => h === name)
+    if (idx === -1) {
+      header.push(name)
+      idx = header.length - 1
+      // 将所有行扩至新长度
+      for (let i = 0; i < rows.length; i++) {
+        while (rows[i].length < header.length) rows[i].push('')
+      }
+    }
+    return idx
+  }
+
+  const colIdx = {
+    name: ensureCol('主办单位名称'),
+    kind: ensureCol('主办单位性质'),
+    icp: ensureCol('服务备案号'),
+    pass_time: ensureCol('审核日期'),
+    main_icp: ensureCol('主体备案号'),
+    site_name: ensureCol('站点名称'),
+    home_url: ensureCol('首页地址'),
+    leader_name: ensureCol('负责人'),
+    limit_access: ensureCol('限制访问'),
+    content_type_name: ensureCol('内容类型名称'),
+    query_time: ensureCol('查询时间'),
+  }
+
+  // 回填：仅处理原先查询时间为空的那些行（plan.rowIndexByDomain 中保存的是那些行）
+  for (const [domain, entry] of domainToRecord) {
+    const rowsToFill = plan.rowIndexByDomain.get(domain)
+    if (!rowsToFill || rowsToFill.length === 0) continue
+    const r = entry && entry.record ? entry.record : {}
+    const name =
+      r.unit || r.companyName || r.subject || r.mainLicenseSubject || ''
+    const nowStr = entry.firstQueryAt || ''
+    for (const i of rowsToFill) {
+      // 行长度同步到表头
+      while (rows[i].length < header.length) rows[i].push('')
+      rows[i][colIdx.name] = name || ''
+      rows[i][colIdx.kind] = r.kind || ''
+      rows[i][colIdx.icp] = r.icp || ''
+      rows[i][colIdx.pass_time] = r.pass_time || ''
+      rows[i][colIdx.main_icp] = r.main_icp || ''
+      rows[i][colIdx.site_name] = r.site_name || ''
+      rows[i][colIdx.home_url] = r.home_url || ''
+      rows[i][colIdx.leader_name] = r.leader_name || ''
+      rows[i][colIdx.limit_access] = r.limit_access || ''
+      rows[i][colIdx.content_type_name] = r.content_type_name || ''
+      rows[i][colIdx.query_time] = nowStr
+    }
+  }
+
+  // 写回规范化表头
+  rows[0] = header
+  return rows
+}
+
+/**
+ * 统一导出函数：将二维数组写入 Excel 文件
+ * @param {any[][]} outRows
+ * @param {string} sheetName
+ * @returns {string} 输出文件绝对路径
+ */
+function writeOutputRows(outRows, sheetName) {
+  const outWb = xlsx.utils.book_new()
+  const outSheet = xlsx.utils.aoa_to_sheet(outRows)
+  xlsx.utils.book_append_sheet(outWb, outSheet, sheetName || '结果')
+  const outDir = ensureResultDir()
+  const outName = buildOutputFileName()
+  const outPath = path.join(outDir, outName)
+  xlsx.writeFile(outWb, outPath)
+  console.log(`已输出文件: ${outPath}`)
+  return outPath
 }
 
 /**
@@ -314,7 +454,7 @@ async function executeDomainQuery(uniqueDomains, appcode) {
   const cache = loadCache()
   let consecutiveErrors = 0
   const MAX_CONSECUTIVE_ERRORS = 10
-  
+
   for (const d of uniqueDomains) {
     // 缓存兼容两种形态：旧版 string，新版 { record, firstQueryAt }
     if (ENABLE_CACHE && cache && cache[d]) {
@@ -331,39 +471,46 @@ async function executeDomainQuery(uniqueDomains, appcode) {
           record: entry.record || null,
           firstQueryAt: entry.firstQueryAt || formatDateTime(new Date()),
         })
-        const name = entry && entry.record ? (entry.record.unit || entry.record.companyName || '') : ''
+        const name =
+          entry && entry.record
+            ? entry.record.unit || entry.record.companyName || ''
+            : ''
         console.log(`缓存命中: ${d} => ${name}`)
         continue
       }
     }
-    
+
     console.log(`查询开始: ${d} (aliyun)`)
     try {
       const detail = await queryCompanyNameDetailed(d, appcode)
-      
+
       const name = detail.companyName || '未找到'
       const nowStr = formatDateTime(new Date())
-      
+
       // 检查查询是否成功，只有真正成功时才保存结果
       if (name && name !== '未找到' && name !== '查询失败') {
         domainToRecord.set(d, { record: detail.record, firstQueryAt: nowStr })
         consecutiveErrors = 0
         console.log(`查询成功: ${d} => ${name} [${detail.provider}]`)
-        
+
         if (ENABLE_CACHE) {
           cache[d] = { record: detail.record, firstQueryAt: nowStr }
         }
       } else {
         consecutiveErrors++
-        console.log(`查询失败: ${d} => ${name} [连续错误: ${consecutiveErrors}/${MAX_CONSECUTIVE_ERRORS}]`)
-        
+        console.log(
+          `查询失败: ${d} => ${name} [连续错误: ${consecutiveErrors}/${MAX_CONSECUTIVE_ERRORS}]`,
+        )
+
         // 检查是否达到最大连续错误数
         if (consecutiveErrors >= MAX_CONSECUTIVE_ERRORS) {
-          console.log(`\n⚠️  连续错误次数已达到 ${MAX_CONSECUTIVE_ERRORS} 次，查询终止`)
+          console.log(
+            `\n⚠️  连续错误次数已达到 ${MAX_CONSECUTIVE_ERRORS} 次，查询终止`,
+          )
           return { domainToRecord, cache, shouldRestart: true }
         }
       }
-      
+
       // 简单节流，避免触发限流
       await new Promise(r => setTimeout(r, 200))
     } catch (e) {
@@ -373,15 +520,17 @@ async function executeDomainQuery(uniqueDomains, appcode) {
           e && e.message ? e.message : 'unknown'
         }) [连续错误: ${consecutiveErrors}/${MAX_CONSECUTIVE_ERRORS}]`,
       )
-      
+
       // 检查是否达到最大连续错误数
       if (consecutiveErrors >= MAX_CONSECUTIVE_ERRORS) {
-        console.log(`\n⚠️  连续错误次数已达到 ${MAX_CONSECUTIVE_ERRORS} 次，查询终止`)
+        console.log(
+          `\n⚠️  连续错误次数已达到 ${MAX_CONSECUTIVE_ERRORS} 次，查询终止`,
+        )
         return { domainToRecord, cache, shouldRestart: false }
       }
     }
   }
-  
+
   return { domainToRecord, cache, shouldRestart: false }
 }
 
@@ -394,11 +543,11 @@ async function main() {
     console.error('未找到输入文件: domain.xlsx')
     process.exit(1)
   }
-  
+
   console.log('开始读取 Excel: domain.xlsx')
   console.log(`当前运行目录: ${BASE_DIR}`)
   if (ENABLE_CACHE) console.log(`缓存文件路径: ${CACHE_FILE}`)
-  
+
   // 加载appcode
   let appcode = loadAppcode()
   if (!appcode) {
@@ -412,15 +561,24 @@ async function main() {
   } else {
     console.log('已加载appcode')
   }
-  
-  const domains = readDomainsFromExcel(inputPath)
-  if (domains.length === 0) {
-    console.error('未在 Excel 中找到任何域名。请确认第一列标题为 "上报域名"。')
+
+  const plan = readExcelPlan(inputPath)
+  if (!plan.rows || plan.rows.length === 0) {
+    console.error('Excel 为空或未读取到任何数据。')
     process.exit(1)
+  }
+  const domains = plan.domainsToQuery
+  if (domains.length === 0) {
+    console.log(
+      '未发现需要查询的行（所有行均已有“查询时间”或无可用域名），将直接导出原始表内容。',
+    )
+    const outRows = buildAugmentedOutput(plan, new Map())
+    writeOutputRows(outRows, plan.sheetName)
+    return
   }
 
   // Quick provider availability probe (skip free providers if unreachable)
-  console.log('将仅使用阿里云 icpv4.market.alicloudapi.com 进行查询')
+  console.log('使用阿里云 icpv4.market.alicloudapi.com 进行查询')
 
   // De-duplicate while preserving order
   const seen = new Set()
@@ -429,74 +587,32 @@ async function main() {
     seen.add(d)
     return true
   })
+  const originalTotal = Math.max(0, (plan.rows && plan.rows.length ? plan.rows.length - 1 : 0))
   console.log(
-    `待查询域名数: 原始 ${domains.length}，去重后 ${uniqueDomains.length}`,
+    `待查询域名数: 原始总数据 ${originalTotal}，去掉有"查询时间"并去重后 ${uniqueDomains.length}`,
   )
 
   let domainToRecord, cache, shouldRestart
-  
+
   // 主查询循环，支持appcode更新后重新开始
   while (true) {
     const result = await executeDomainQuery(uniqueDomains, appcode)
     domainToRecord = result.domainToRecord
     cache = result.cache
     shouldRestart = result.shouldRestart
-    
+
     if (!shouldRestart) {
       break // 正常完成或连续错误终止
     }
-    
+
     // 需要重新开始（连续错误达到阈值）- 先生成当前结果文件
     console.log('\n正在生成当前查询结果...')
-    
-    // 生成当前结果文件
-    const aoa = [[
-      '序号',
-      '上报域名',
-      '主办单位名称',
-      '主办单位性质',
-      '服务备案号',
-      '审核日期',
-      '主体备案号',
-      '站点名称',
-      '首页地址',
-      '负责人',
-      '限制访问',
-      '内容类型名称',
-      '查询时间',
-    ]]
-    // 只保存成功查询的域名结果
-    let index = 1
-    for (const [d, entry] of domainToRecord) {
-      const r = entry.record || {}
-      aoa.push([
-        index++,
-        d || '',
-        r.unit || r.companyName || r.subject || r.mainLicenseSubject || '',
-        r.kind || '',
-        r.icp || '',
-        r.pass_time || '',
-        r.main_icp || '',
-        r.site_name || '',
-        r.home_url || '',
-        r.leader_name || '',
-        r.limit_access || '',
-        r.content_type_name || '',
-        entry.firstQueryAt || '',
-      ])
-    }
 
-    const outWb = xlsx.utils.book_new()
-    const outSheet = xlsx.utils.aoa_to_sheet(aoa)
-    xlsx.utils.book_append_sheet(outWb, outSheet, '结果')
-
-    const outDir = ensureResultDir()
-    const outName = buildOutputFileName()
-    const outPath = path.join(outDir, outName)
-    xlsx.writeFile(outWb, outPath)
-    console.log(`已输出文件: ${outPath}`)
+    // 生成当前结果文件（保留原有行数和顺序，仅回填新增查询的数据）
+    const outRows = buildAugmentedOutput(plan, domainToRecord)
+    const outPath = writeOutputRows(outRows, plan.sheetName)
     if (ENABLE_CACHE) saveCache(cache)
-    
+
     console.log('\n需要更新appcode，请重新输入')
     const newAppcode = await promptForAppcode()
     if (newAppcode) {
@@ -513,51 +629,8 @@ async function main() {
 
   // 正常完成查询，生成最终结果文件
   console.log('\n查询完成，正在生成结果文件...')
-  const aoa = [[
-    '序号',
-    '上报域名',
-    '主办单位名称',
-    '主办单位性质',
-    '服务备案号',
-    '审核日期',
-    '主体备案号',
-    '站点名称',
-    '首页地址',
-    '负责人',
-    '限制访问',
-    '内容类型名称',
-    '查询时间',
-  ]]
-  // 只保存成功查询的域名结果
-  let index = 1
-  for (const [d, entry] of domainToRecord) {
-    const r = entry.record || {}
-    aoa.push([
-      index++,
-      d || '',
-      r.unit || r.companyName || r.subject || r.mainLicenseSubject || '',
-      r.kind || '',
-      r.icp || '',
-      r.pass_time || '',
-      r.main_icp || '',
-      r.site_name || '',
-      r.home_url || '',
-      r.leader_name || '',
-      r.limit_access || '',
-      r.content_type_name || '',
-      entry.firstQueryAt || '',
-    ])
-  }
-
-  const outWb = xlsx.utils.book_new()
-  const outSheet = xlsx.utils.aoa_to_sheet(aoa)
-  xlsx.utils.book_append_sheet(outWb, outSheet, '结果')
-
-  const outDir = ensureResultDir()
-  const outName = buildOutputFileName()
-  const outPath = path.join(outDir, outName)
-  xlsx.writeFile(outWb, outPath)
-  console.log(`已输出文件: ${outPath}`)
+  const outRows = buildAugmentedOutput(plan, domainToRecord)
+  const outPath = writeOutputRows(outRows, plan.sheetName)
   if (ENABLE_CACHE) saveCache(cache)
 }
 
